@@ -75,7 +75,7 @@ class LLMEngine:
         else:
             self.decode_steps += 1
         token_ids = self.model_runner.call("run", seqs, is_prefill)
-        # the sampler has already synced with the GPU, so the tokens are available at this moment
+        # The runner has synchronized before returning any available tokens.
         token_time = perf_counter()
         produced = self.scheduler.postprocess(seqs, token_ids, is_prefill)
         for seq in produced:

@@ -197,9 +197,10 @@ class ModelRunner:
         return temperatures
 
     @torch.inference_mode()
-    def run_model(self, input_ids: torch.Tensor, positions: torch.Tensor, is_prefill: bool):
+    def run_model(self, input_ids: torch.Tensor, positions: torch.Tensor, is_prefill: bool, skip_lm_head: bool = False):
         if is_prefill or self.enforce_eager or input_ids.size(0) > 512:
-            return self.model.compute_logits(self.model(input_ids, positions))
+            hidden_states = self.model(input_ids, positions)
+            return None if skip_lm_head else self.model.compute_logits(hidden_states)
         else:
             bs = input_ids.size(0)
             context = get_context()
@@ -215,8 +216,17 @@ class ModelRunner:
             graph.replay()
             return self.model.compute_logits(graph_vars["outputs"][:bs])
 
-    def run(self, seqs: list[Sequence], is_prefill: bool) -> list[int]:
+    def run(self, seqs: list[Sequence], is_prefill: bool) -> list[int | None] | None:
         input_ids, positions = self.prepare_prefill(seqs) if is_prefill else self.prepare_decode(seqs)
+        # The scheduler places an unfinished chunk in its own batch.
+        if is_prefill and len(seqs) == 1:
+            seq = seqs[0]
+            if seq.num_cached_tokens + seq.num_scheduled_tokens < seq.num_tokens:
+                self.run_model(input_ids, positions, is_prefill, skip_lm_head=True)
+                # Match the blocking sampler path before returning to the engine.
+                torch.cuda.current_stream().synchronize()
+                reset_context()
+                return [None] if self.rank == 0 else None
         temperatures = self.prepare_sample(seqs) if self.rank == 0 else None
         logits = self.run_model(input_ids, positions, is_prefill)
         token_ids = self.sampler(logits, temperatures).tolist() if self.rank == 0 else None
