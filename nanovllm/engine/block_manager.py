@@ -1,4 +1,4 @@
-from collections import deque
+from collections import OrderedDict
 import xxhash
 import numpy as np
 
@@ -30,7 +30,7 @@ class BlockManager:
         self.enable_prefix_cache = enable_prefix_cache
         self.blocks: list[Block] = [Block(i) for i in range(num_blocks)]
         self.hash_to_block_id: dict[int, int] = dict()
-        self.free_block_ids: deque[int] = deque(range(num_blocks))
+        self.free_block_ids: OrderedDict[int, None] = OrderedDict.fromkeys(range(num_blocks))
         self.used_block_ids: set[int] = set()
 
     @classmethod
@@ -42,7 +42,7 @@ class BlockManager:
         return h.intdigest()
 
     def _allocate_block(self) -> int:
-        block_id = self.free_block_ids.popleft()
+        block_id, _ = self.free_block_ids.popitem(last=False)
         block = self.blocks[block_id]
         assert block.ref_count == 0
         if block.hash != -1 and self.hash_to_block_id.get(block.hash) == block_id:
@@ -54,7 +54,10 @@ class BlockManager:
     def _deallocate_block(self, block_id: int):
         assert self.blocks[block_id].ref_count == 0
         self.used_block_ids.remove(block_id)
-        self.free_block_ids.append(block_id)
+        self.free_block_ids[block_id] = None
+        block = self.blocks[block_id]
+        if block.hash == -1 or self.hash_to_block_id.get(block.hash) != block_id:
+            self.free_block_ids.move_to_end(block_id, last=False)
 
     def can_allocate(self, seq: Sequence) -> int:
         h = -1
@@ -85,7 +88,7 @@ class BlockManager:
                 block.ref_count += 1
             else:
                 block.ref_count = 1
-                self.free_block_ids.remove(block_id)
+                del self.free_block_ids[block_id]
                 self.used_block_ids.add(block_id)
             seq.block_table.append(block_id)
         for i in range(num_cached_blocks, seq.num_blocks):
@@ -120,4 +123,8 @@ class BlockManager:
             token_ids = seq.block(i)
             h = self.compute_hash(token_ids, h)
             block.update(h, token_ids)
+            previous_id = self.hash_to_block_id.get(h)
+            if previous_id in self.free_block_ids:
+                # This copy is no longer reachable by a prefix lookup.
+                self.free_block_ids.move_to_end(previous_id, last=False)
             self.hash_to_block_id[h] = block.block_id
