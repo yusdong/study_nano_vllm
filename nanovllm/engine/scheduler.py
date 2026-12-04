@@ -18,6 +18,7 @@ class Scheduler:
         )
         self.prefix_query_tokens = 0
         self.prefix_hit_tokens = 0
+        self.last_step_prefill = False
         self.waiting: deque[Sequence] = deque()
         self.running: deque[Sequence] = deque()
 
@@ -28,6 +29,12 @@ class Scheduler:
         self.waiting.append(seq)
 
     def schedule(self) -> tuple[list[Sequence], bool]:
+        if self.waiting and self.running and self.last_step_prefill:
+            decode = self.schedule_decode(allow_preemption=False)
+            if decode:
+                self.last_step_prefill = False
+                return decode, False
+
         scheduled_seqs = []
         num_batched_tokens = 0
 
@@ -60,13 +67,25 @@ class Scheduler:
             scheduled_seqs.append(seq)
 
         if scheduled_seqs:
+            self.last_step_prefill = True
             return scheduled_seqs, True
 
-        # decode
+        self.last_step_prefill = False
         if not self.running:
             raise RuntimeError("No request can be scheduled with the available KV blocks")
+        decode = self.schedule_decode(allow_preemption=True)
+        if not decode:
+            # The last running request was preempted at a block boundary.
+            return self.schedule()
+        return decode, False
+
+    def schedule_decode(self, allow_preemption: bool) -> list[Sequence]:
+        scheduled_seqs = []
         while self.running and len(scheduled_seqs) < self.max_num_seqs:
             seq = self.running.popleft()
+            if not allow_preemption and not self.block_manager.can_append(seq):
+                self.running.appendleft(seq)
+                break
             while not self.block_manager.can_append(seq):
                 if self.running:
                     self.preempt(self.running.pop())
@@ -78,11 +97,8 @@ class Scheduler:
                 seq.is_prefill = False
                 self.block_manager.may_append(seq)
                 scheduled_seqs.append(seq)
-        if not scheduled_seqs:
-            # The last running request was preempted at a block boundary.
-            return self.schedule()
         self.running.extendleft(reversed(scheduled_seqs))
-        return scheduled_seqs, False
+        return scheduled_seqs
 
     def preempt(self, seq: Sequence):
         seq.metrics.num_preemptions += 1
