@@ -16,6 +16,9 @@ class Config:
     eos: int = -1
     kvcache_block_size: int = 256
     num_kvcache_blocks: int = -1
+    max_kvcache_blocks: int | None = None
+    enable_chunked_prefill: bool = True
+    enable_prefix_cache: bool = True
 
     def __post_init__(self):
         assert os.path.isdir(self.model)

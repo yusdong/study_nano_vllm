@@ -1,8 +1,10 @@
 from copy import copy
 from enum import Enum, auto
 from itertools import count
+from time import perf_counter
 
 from nanovllm.sampling_params import SamplingParams
+from nanovllm.outputs import RequestMetrics
 
 
 class SequenceStatus(Enum):
@@ -29,6 +31,7 @@ class Sequence:
         self.temperature = sampling_params.temperature
         self.max_tokens = sampling_params.max_tokens
         self.ignore_eos = sampling_params.ignore_eos
+        self.metrics = RequestMetrics(arrival_time=perf_counter(), num_prompt_tokens=len(token_ids))
 
     def __len__(self):
         return self.num_tokens
