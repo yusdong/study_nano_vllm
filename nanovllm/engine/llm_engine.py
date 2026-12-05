@@ -37,6 +37,7 @@ class LLMEngine:
         self.prefill_steps = 0
         self.partial_prefill_steps = 0
         self.decode_steps = 0
+        self.mixed_steps = 0
         atexit.register(self.exit)
 
     def exit(self):
@@ -61,8 +62,12 @@ class LLMEngine:
         and submit new requests between steps.
         """
         seqs, is_prefill = self.scheduler.schedule()
-        num_tokens = sum(seq.num_scheduled_tokens for seq in seqs) if is_prefill else -len(seqs)
+        # step 的正值沿用 prefill token 计数；混合轮同时计入含 decode 的步数。
+        num_tokens = sum(seq.num_scheduled_tokens for seq in seqs if seq.is_prefill) if is_prefill else -len(seqs)
         if is_prefill:
+            if any(not seq.is_prefill for seq in seqs):
+                self.mixed_steps += 1
+                self.decode_steps += 1
             self.prefill_tokens += num_tokens
             self.prefill_steps += 1
             self.partial_prefill_steps += any(

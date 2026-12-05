@@ -157,7 +157,12 @@ class ModelRunner:
             seqlen_q = seq.num_scheduled_tokens
             end = start + seqlen_q
             seqlen_k = end
-            input_ids.extend(seq[start:end])
+            # decode 行的 Q 长度是 1，K 长度包含历史。TP 从进程只收到 last_token。
+            # 和 prefill 行一起打平成一条 token 轴，共享投影、MLP 和一次 paged varlen attention。
+            if seq.is_prefill:
+                input_ids.extend(seq[start:end])
+            else:
+                input_ids.append(seq.last_token)
             positions.extend(range(start, end))
             cu_seqlens_q.append(cu_seqlens_q[-1] + seqlen_q)
             cu_seqlens_k.append(cu_seqlens_k[-1] + seqlen_k)
@@ -248,7 +253,9 @@ class ModelRunner:
         context_lens = torch.zeros(max_bs, dtype=torch.int32)
         block_tables = torch.zeros(max_bs, max_num_blocks, dtype=torch.int32)
         outputs = torch.zeros(max_bs, hf_config.hidden_size)
-        self.graph_bs = [1, 2, 4, 8] + list(range(16, max_bs + 1, 16))
+        # 任意 max_num_seqs 都要有能容纳最后一批的 graph，且不捕获超出容量的形状。
+        self.graph_bs = sorted({b for b in (1, 2, 4, 8) if b <= max_bs}
+                               | set(range(16, max_bs + 1, 16)) | {max_bs})
         self.graphs = {}
         self.graph_pool = None
 

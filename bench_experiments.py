@@ -56,6 +56,7 @@ def replay(args):
         enforce_eager=args.eager,
         enable_chunked_prefill=not args.no_chunk_prefill,
         enable_prefix_cache=not args.no_prefix_cache,
+        enable_mixed_batching=not args.no_mixed_batching,
     )
     config = llm.model_runner.config
     if args.kv_blocks is not None and config.num_kvcache_blocks != args.kv_blocks:
@@ -75,6 +76,7 @@ def replay(args):
         "prefill_steps": llm,
         "partial_prefill_steps": llm,
         "decode_steps": llm,
+        "mixed_steps": llm,
         "prefix_query_tokens": scheduler,
         "prefix_hit_tokens": scheduler,
     }
@@ -90,6 +92,9 @@ def replay(args):
             raise RuntimeError("Unexpected completion length")
 
     stats = BenchmarkStats.from_metrics(metrics, duration)
+    # 每个请求单独判断：首 token 和最慢一次出字间隔都达标才计数。
+    passed = sum(m.ttft * 1000 <= args.ttft_slo_ms and
+                 max(m.itl, default=0) * 1000 <= args.itl_slo_ms for m in metrics)
     measured = {key: getattr(owner, key) - before[key] for key, owner in counters.items()}
     queries, hits = measured["prefix_query_tokens"], measured["prefix_hit_tokens"]
     by_kind = {
@@ -118,6 +123,9 @@ def replay(args):
         },
         "eager": args.eager,
         "chunked_prefill": config.enable_chunked_prefill,
+        "mixed_batching": config.enable_mixed_batching,
+        "goodput": {"ttft_slo_ms": args.ttft_slo_ms, "max_itl_slo_ms": args.itl_slo_ms,
+                    "passed_requests": passed, "requests_per_second": passed / duration},
         "prefix_cache": config.enable_prefix_cache,
         "gpu": torch.cuda.get_device_name(),
         "torch": torch.__version__,
@@ -215,6 +223,9 @@ def main():
     run.add_argument("--kv-blocks", type=int)
     run.add_argument("--eager", action="store_true")
     run.add_argument("--no-chunk-prefill", action="store_true")
+    run.add_argument("--no-mixed-batching", action="store_true")
+    run.add_argument("--ttft-slo-ms", type=float, default=200)
+    run.add_argument("--itl-slo-ms", type=float, default=50)
     run.add_argument("--no-prefix-cache", action="store_true")
     run.add_argument("--scenario", default="online")
     run.add_argument("--variant", default="baseline")

@@ -18,6 +18,7 @@ class Config:
     num_kvcache_blocks: int = -1
     max_kvcache_blocks: int | None = None
     enable_chunked_prefill: bool = True
+    enable_mixed_batching: bool = True
     enable_prefix_cache: bool = True
 
     def __post_init__(self):
