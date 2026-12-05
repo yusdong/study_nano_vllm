@@ -69,7 +69,13 @@ class Attention(nn.Module):
                                        max_seqlen_k=context.max_seqlen_k, cu_seqlens_k=context.cu_seqlens_k,
                                        softmax_scale=self.scale, causal=True, block_table=context.block_tables)
         else:    # decode
-            o = flash_attn_with_kvcache(q.unsqueeze(1), k_cache, v_cache,
-                                        cache_seqlens=context.context_lens, block_table=context.block_tables, 
-                                        softmax_scale=self.scale, causal=True)
+            o = self.decode_from_cache(q)
         return o
+
+    def decode_from_cache(self, q: torch.Tensor):
+        # 两条 decode 路径共享同一个 attention 后端；调用前本轮 K/V 已写入。
+        context = get_context()
+        return flash_attn_with_kvcache(
+            q.unsqueeze(1), self.k_cache, self.v_cache, cache_seqlens=context.context_lens,
+            block_table=context.block_tables, softmax_scale=self.scale, causal=True,
+        )

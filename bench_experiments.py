@@ -56,6 +56,7 @@ def replay(args):
         enforce_eager=args.eager,
         enable_chunked_prefill=not args.no_chunk_prefill,
         enable_prefix_cache=not args.no_prefix_cache,
+        enable_fused_decode=not args.no_fused_decode,
     )
     config = llm.model_runner.config
     if args.kv_blocks is not None and config.num_kvcache_blocks != args.kv_blocks:
@@ -118,6 +119,8 @@ def replay(args):
         },
         "eager": args.eager,
         "chunked_prefill": config.enable_chunked_prefill,
+        "fused_decode_enabled": config.enable_fused_decode,
+        "fused_decode_layers": llm.model_runner.fused_decode_layers,
         "prefix_cache": config.enable_prefix_cache,
         "gpu": torch.cuda.get_device_name(),
         "torch": torch.__version__,
@@ -215,6 +218,7 @@ def main():
     run.add_argument("--kv-blocks", type=int)
     run.add_argument("--eager", action="store_true")
     run.add_argument("--no-chunk-prefill", action="store_true")
+    run.add_argument("--no-fused-decode", action="store_true")
     run.add_argument("--no-prefix-cache", action="store_true")
     run.add_argument("--scenario", default="online")
     run.add_argument("--variant", default="baseline")

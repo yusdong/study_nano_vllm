@@ -6,7 +6,7 @@ from multiprocessing.shared_memory import SharedMemory
 
 from nanovllm.config import Config
 from nanovllm.engine.sequence import Sequence
-from nanovllm.models.qwen3 import Qwen3ForCausalLM
+from nanovllm.models.qwen3 import Qwen3ForCausalLM, Qwen3Attention
 from nanovllm.layers.sampler import Sampler
 from nanovllm.utils.context import set_context, get_context, reset_context
 from nanovllm.utils.loader import load_model
@@ -39,6 +39,16 @@ class ModelRunner:
         torch.set_default_dtype(self.dtype)
         torch.set_default_device("cuda")
         self.model = Qwen3ForCausalLM(hf_config)
+        # capture 前决定执行路径，graph replay 时会复用捕获到的算子。
+        self.fused_decode_layers = 0
+        for module in self.model.modules():
+            if isinstance(module, Qwen3Attention):
+                module.enable_fused_decode = (
+                    config.enable_fused_decode and not module.qkv_bias
+                    and self.dtype in (torch.float16, torch.bfloat16)
+                    and module.head_dim in (32, 64, 128, 256)
+                )
+                self.fused_decode_layers += int(module.enable_fused_decode)
         load_model(self.model, config.model)
         self.sampler = Sampler()
         self.warmup_model()
@@ -248,7 +258,9 @@ class ModelRunner:
         context_lens = torch.zeros(max_bs, dtype=torch.int32)
         block_tables = torch.zeros(max_bs, max_num_blocks, dtype=torch.int32)
         outputs = torch.zeros(max_bs, hf_config.hidden_size)
-        self.graph_bs = [1, 2, 4, 8] + list(range(16, max_bs + 1, 16))
+        # 任意 max_num_seqs 都要有能容纳最后一批的 graph，且不捕获超出容量的形状。
+        self.graph_bs = sorted({b for b in (1, 2, 4, 8) if b <= max_bs}
+                               | set(range(16, max_bs + 1, 16)) | {max_bs})
         self.graphs = {}
         self.graph_pool = None
 
