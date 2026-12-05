@@ -18,9 +18,12 @@ class Config:
     num_kvcache_blocks: int = -1
     max_kvcache_blocks: int | None = None
     enable_chunked_prefill: bool = True
+    decode_metadata_mode: str = "incremental"  # baseline、staged 或 incremental
     enable_prefix_cache: bool = True
 
     def __post_init__(self):
+        if self.decode_metadata_mode not in {"baseline", "staged", "incremental"}:
+            raise ValueError(f"Unknown decode metadata mode: {self.decode_metadata_mode}")
         assert os.path.isdir(self.model)
         assert self.kvcache_block_size % 256 == 0
         assert 1 <= self.tensor_parallel_size <= 8

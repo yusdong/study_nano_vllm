@@ -99,7 +99,8 @@ class BlockManager:
             if block.ref_count == 0:
                 self._deallocate_block(block_id)
         seq.num_cached_tokens = 0
-        seq.block_table.clear()
+        # 抢占后分配新的 list；元数据缓存以表对象区分同一请求的两次 KV 分配。
+        seq.block_table = []
 
     def can_append(self, seq: Sequence) -> bool:
         return len(self.free_block_ids) >= (len(seq) % self.block_size == 1)

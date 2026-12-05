@@ -1,6 +1,7 @@
 """Replay one synthetic mixed workload across nano-vLLM experiment branches."""
 
 import argparse
+from functools import wraps
 from collections import defaultdict
 import hashlib
 import json
@@ -50,14 +51,30 @@ def replay(args):
     llm = LLM(
         str(model),
         max_num_batched_tokens=args.batch_tokens,
-        max_num_seqs=32,
+        max_num_seqs=args.max_seqs,
         max_model_len=4096,
         max_kvcache_blocks=args.kv_blocks,
         enforce_eager=args.eager,
         enable_chunked_prefill=not args.no_chunk_prefill,
         enable_prefix_cache=not args.no_prefix_cache,
+        decode_metadata_mode=args.decode_metadata,
     )
     config = llm.model_runner.config
+    if args.nvtx:
+        # 只在采集时间线时加标记；常规对照不承担 profiler 的 Python 开销。
+        runner = llm.model_runner
+        def mark(owner, name):
+            original = getattr(owner, name)
+            @wraps(original)
+            def measured(*a, **kw):
+                with torch.cuda.nvtx.range(name):
+                    return original(*a, **kw)
+            setattr(owner, name, measured)
+        mark(runner, "prepare_decode")
+        mark(runner, "run_model")
+        mark(runner.sampler, "forward")
+        if runner.decode_metadata is not None:
+            mark(runner.decode_metadata, "prepare")
     if args.kv_blocks is not None and config.num_kvcache_blocks != args.kv_blocks:
         raise ValueError(f"Requested {args.kv_blocks} KV blocks, available {config.num_kvcache_blocks}")
     capacity = min(config.max_model_len, config.num_kvcache_blocks * config.kvcache_block_size)
@@ -79,6 +96,11 @@ def replay(args):
         "prefix_hit_tokens": scheduler,
     }
     before = {key: getattr(owner, key) for key, owner in counters.items()}
+    metadata = llm.model_runner.decode_metadata
+    if metadata is not None:
+        for name in ("steps", "uploaded_table_rows", "table_copies"):
+            counters[name] = metadata
+            before[name] = getattr(metadata, name)
     torch.manual_seed(args.seed)
     torch.cuda.reset_peak_memory_stats()
     finished, duration = run_benchmark(llm, requests, arrivals, use_tqdm=False)
@@ -118,6 +140,7 @@ def replay(args):
         },
         "eager": args.eager,
         "chunked_prefill": config.enable_chunked_prefill,
+        "decode_metadata_mode": config.decode_metadata_mode,
         "prefix_cache": config.enable_prefix_cache,
         "gpu": torch.cuda.get_device_name(),
         "torch": torch.__version__,
@@ -215,6 +238,9 @@ def main():
     run.add_argument("--kv-blocks", type=int)
     run.add_argument("--eager", action="store_true")
     run.add_argument("--no-chunk-prefill", action="store_true")
+    run.add_argument("--decode-metadata", choices=["baseline", "staged", "incremental"], default="incremental")
+    run.add_argument("--nvtx", action="store_true")
+    run.add_argument("--max-seqs", type=int, default=32, choices=[1, 8, 32])
     run.add_argument("--no-prefix-cache", action="store_true")
     run.add_argument("--scenario", default="online")
     run.add_argument("--variant", default="baseline")

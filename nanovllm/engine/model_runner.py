@@ -6,6 +6,7 @@ from multiprocessing.shared_memory import SharedMemory
 
 from nanovllm.config import Config
 from nanovllm.engine.sequence import Sequence
+from nanovllm.engine.decode_metadata import DecodeMetadata
 from nanovllm.models.qwen3 import Qwen3ForCausalLM
 from nanovllm.layers.sampler import Sampler
 from nanovllm.utils.context import set_context, get_context, reset_context
@@ -43,8 +44,11 @@ class ModelRunner:
         self.sampler = Sampler()
         self.warmup_model()
         self.allocate_kv_cache()
+        self.decode_metadata = None
         if not self.enforce_eager:
             self.capture_cudagraph()
+            if self.world_size == 1 and config.decode_metadata_mode != "baseline":
+                self.decode_metadata = DecodeMetadata(self.graph_vars, self.block_size, config.decode_metadata_mode)
         torch.set_default_device("cpu")
         torch.set_default_dtype(default_dtype)
 
@@ -228,7 +232,19 @@ class ModelRunner:
             graph.replay()
             return self.model.compute_logits(graph_vars["outputs"][:bs])
 
+    @torch.inference_mode()
     def run(self, seqs: list[Sequence], is_prefill: bool) -> list[int]:
+        if not is_prefill and self.decode_metadata is not None and len(seqs) <= self.graph_bs[-1]:
+            size = len(seqs)
+            bucket = next(b for b in self.graph_bs if b >= size)
+            temperatures = self.decode_metadata.prepare(seqs, bucket)
+            # graph 已捕获设备端输入地址；host 直接填这些地址，无需中间 GPU tensor。
+            self.graphs[bucket].replay()
+            set_context(False)
+            logits = self.model.compute_logits(self.graph_vars["outputs"][:size])
+            tokens = self.sampler(logits, temperatures).tolist()
+            reset_context()
+            return tokens
         input_ids, positions = self.prepare_prefill(seqs) if is_prefill else self.prepare_decode(seqs)
         temperatures = self.prepare_sample(seqs) if self.rank == 0 else None
         logits = self.run_model(input_ids, positions, is_prefill)
@@ -248,7 +264,9 @@ class ModelRunner:
         context_lens = torch.zeros(max_bs, dtype=torch.int32)
         block_tables = torch.zeros(max_bs, max_num_blocks, dtype=torch.int32)
         outputs = torch.zeros(max_bs, hf_config.hidden_size)
-        self.graph_bs = [1, 2, 4, 8] + list(range(16, max_bs + 1, 16))
+        # 任意 max_num_seqs 都要有能容纳最后一批的 graph，且不捕获超出容量的形状。
+        self.graph_bs = sorted({b for b in (1, 2, 4, 8) if b <= max_bs}
+                               | set(range(16, max_bs + 1, 16)) | {max_bs})
         self.graphs = {}
         self.graph_pool = None
 
