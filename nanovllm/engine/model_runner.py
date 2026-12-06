@@ -23,10 +23,20 @@ class ModelRunner:
         self.rank = rank
         self.event = event
 
+        configured_dtype = getattr(hf_config, "dtype", None)
+        if configured_dtype is None:
+            configured_dtype = getattr(hf_config, "torch_dtype", None)
+        model_dtype = configured_dtype if configured_dtype is not None else torch.bfloat16
+        if isinstance(model_dtype, str):
+            model_dtype = getattr(torch, model_dtype.removeprefix("torch."), None)
+        if model_dtype not in (torch.float16, torch.bfloat16, torch.float32, torch.float64):
+            raise ValueError(f"Invalid model dtype in {config.model}/config.json: {configured_dtype!r}")
+        self.dtype = model_dtype
+
         dist.init_process_group("nccl", "tcp://localhost:2333", world_size=self.world_size, rank=rank)
         torch.cuda.set_device(rank)
         default_dtype = torch.get_default_dtype()
-        torch.set_default_dtype(hf_config.dtype)
+        torch.set_default_dtype(self.dtype)
         torch.set_default_device("cuda")
         self.model = Qwen3ForCausalLM(hf_config)
         load_model(self.model, config.model)
@@ -92,6 +102,8 @@ class ModelRunner:
         torch.cuda.empty_cache()
         torch.cuda.reset_peak_memory_stats()
         max_num_batched_tokens, max_model_len = self.config.max_num_batched_tokens, self.config.max_model_len
+        if not self.config.enable_chunked_prefill:
+            max_num_batched_tokens = max(max_num_batched_tokens, max_model_len)
         seq_len = min(max_num_batched_tokens, max_model_len)
         num_seqs = min(max_num_batched_tokens // seq_len, self.config.max_num_seqs)
         seqs = [Sequence([0] * seq_len) for _ in range(num_seqs)]
@@ -109,10 +121,15 @@ class ModelRunner:
         current = torch.cuda.memory_stats()["allocated_bytes.all.current"]
         num_kv_heads = hf_config.num_key_value_heads // self.world_size
         head_dim = getattr(hf_config, "head_dim", hf_config.hidden_size // hf_config.num_attention_heads)
-        block_bytes = 2 * hf_config.num_hidden_layers * self.block_size * num_kv_heads * head_dim * hf_config.dtype.itemsize
+        block_bytes = 2 * hf_config.num_hidden_layers * self.block_size * num_kv_heads * head_dim * self.dtype.itemsize
         config.num_kvcache_blocks = int(total * config.gpu_memory_utilization - used - peak + current) // block_bytes
+        if config.max_kvcache_blocks is not None:
+            config.num_kvcache_blocks = min(config.num_kvcache_blocks, config.max_kvcache_blocks)
         assert config.num_kvcache_blocks > 0
-        self.kv_cache = torch.empty(2, hf_config.num_hidden_layers, config.num_kvcache_blocks, self.block_size, num_kv_heads, head_dim)
+        self.kv_cache = torch.empty(
+            2, hf_config.num_hidden_layers, config.num_kvcache_blocks, self.block_size, num_kv_heads, head_dim,
+            dtype=self.dtype,
+        )
         layer_id = 0
         for module in self.model.modules():
             if hasattr(module, "k_cache") and hasattr(module, "v_cache"):
@@ -140,7 +157,12 @@ class ModelRunner:
             seqlen_q = seq.num_scheduled_tokens
             end = start + seqlen_q
             seqlen_k = end
-            input_ids.extend(seq[start:end])
+            # decode 行的 Q 长度是 1，K 长度包含历史。TP 从进程只收到 last_token。
+            # 和 prefill 行一起打平成一条 token 轴，共享投影、MLP 和一次 paged varlen attention。
+            if seq.is_prefill:
+                input_ids.extend(seq[start:end])
+            else:
+                input_ids.append(seq.last_token)
             positions.extend(range(start, end))
             cu_seqlens_q.append(cu_seqlens_q[-1] + seqlen_q)
             cu_seqlens_k.append(cu_seqlens_k[-1] + seqlen_k)
@@ -231,7 +253,9 @@ class ModelRunner:
         context_lens = torch.zeros(max_bs, dtype=torch.int32)
         block_tables = torch.zeros(max_bs, max_num_blocks, dtype=torch.int32)
         outputs = torch.zeros(max_bs, hf_config.hidden_size)
-        self.graph_bs = [1, 2, 4, 8] + list(range(16, max_bs + 1, 16))
+        # 任意 max_num_seqs 都要有能容纳最后一批的 graph，且不捕获超出容量的形状。
+        self.graph_bs = sorted({b for b in (1, 2, 4, 8) if b <= max_bs}
+                               | set(range(16, max_bs + 1, 16)) | {max_bs})
         self.graphs = {}
         self.graph_pool = None
 
