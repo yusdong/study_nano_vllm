@@ -12,7 +12,8 @@ def _fused_qkv(Q, K, V, POS, Q_WEIGHT, K_WEIGHT, TRIG, KC, VC, SLOTS, OUT,
                EPS: tl.constexpr):
     token = tl.program_id(0)
     head = tl.program_id(1)
-    half = DIM // 2
+    # Triton 3.1 要求 arange 的上界在编译期可知。
+    half: tl.constexpr = DIM // 2
     i = tl.arange(0, half)
     # 一个 program 负责一个 head，GQA 的 Q head 和 KV head 数可以不同。
     if head < Q_HEADS:
