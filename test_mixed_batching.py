@@ -4,6 +4,8 @@ import os
 import pickle
 import unittest
 from types import SimpleNamespace
+from itertools import accumulate
+from unittest.mock import patch
 
 from nanovllm.engine.scheduler import Scheduler
 from nanovllm.engine.sequence import Sequence
@@ -63,9 +65,11 @@ class MixedBatchTest(unittest.TestCase):
         self.assertEqual(sched.schedule(), ([a], False))
 
     @unittest.skipUnless(os.environ.get("MODEL"), "设置 MODEL 以测试真实模型")
-    def test_mixed_matches_individual_logits(self):
+    def test_mixed_matches_dense_kv_logits(self):
         import torch
+        from flash_attn import flash_attn_varlen_func
         from nanovllm import LLM
+        from nanovllm.layers.attention import Attention
 
         # 固定输出 token 做 teacher forcing，避免随机采样差异在下一步放大。
         llm = LLM(os.environ["MODEL"], max_num_seqs=8, max_num_batched_tokens=128,
@@ -80,38 +84,70 @@ class MixedBatchTest(unittest.TestCase):
 
         llm.model_runner.sampler.forward = fixed_token
 
-        def drain():
-            result = {}
-            while not llm.is_finished():
-                # step 输出省略中间块，但 sampler 的 logits 仍按调度行排列。
-                scheduled = []
-                original = llm.scheduler.schedule
-                def record():
-                    rows, varlen = original()
-                    scheduled.extend(s.seq_id for s in rows)
-                    return rows, varlen
-                llm.scheduler.schedule = record
-                try:
-                    outputs, _ = llm.step()
-                finally:
-                    llm.scheduler.schedule = original
-                logits = captured.pop()
-                for out in outputs:
-                    result.setdefault(out.request_id, []).append(logits[scheduled.index(out.request_id)])
-            return result
+        runner = llm.model_runner
+        # 参照模型使用相同权重和矩阵形状，但按请求保存连续 KV，不读取被测路径的页表或 slot。
+        # 固定的输出 token 让参照侧可以完全独立地还原输入、位置及每步应当选取的 logits。
+        streams = {llm.add_request(p, params): p + [11]*params.max_tokens for p in prompts}
+        offsets = dict.fromkeys(streams, 0)
+        history = {}
+        production_run = runner.run
+        step = 0
 
-        reference = []
-        for prompt in prompts:
-            req = llm.add_request(prompt, params)
-            reference.append(drain()[req])
-        ids = [llm.add_request(p, params) for p in prompts]
-        actual = drain()
+        @torch.inference_mode()
+        def compare_step(rows, varlen):
+            nonlocal step
+            step += 1
+            sampled = production_run(rows, varlen)
+            actual = captured.pop()
+            ids = [row.seq_id for row in rows]
+            starts = [offsets[i] for i in ids]
+            sizes = [row.num_scheduled_tokens for row in rows]
+            ends = [s+n for s, n in zip(starts, sizes)]
+            tokens = [t for i, s, e in zip(ids, starts, ends) for t in streams[i][s:e]]
+            positions = [p for s, e in zip(starts, ends) for p in range(s, e)]
+            cu_q = torch.tensor([0, *accumulate(sizes)], dtype=torch.int32, device="cuda")
+            cu_k = torch.tensor([0, *accumulate(ends)], dtype=torch.int32, device="cuda")
+            # 纯 decode 的 CUDA Graph 可能有补齐行。投影也使用相同的形状。
+            padding = 0 if varlen else next(b for b in runner.graph_bs if b >= len(rows)) - len(rows)
+            def dense_attention(layer, q, k, v):
+                keys, values = [], []
+                for req, new_k, new_v in zip(ids, k[:len(tokens)].split(sizes), v[:len(tokens)].split(sizes)):
+                    key = (layer, req)
+                    if key in history:
+                        prev_k, prev_v = history[key]
+                        new_k = torch.cat((prev_k, new_k))
+                        new_v = torch.cat((prev_v, new_v))
+                    history[key] = (new_k, new_v)
+                    keys.append(new_k)
+                    values.append(new_v)
+                out = flash_attn_varlen_func(q[:len(tokens)], torch.cat(keys), torch.cat(values),
+                                             cu_q, cu_k, max(sizes), max(ends), causal=True,
+                                             softmax_scale=layer.scale)
+                if padding:
+                    out = torch.cat((out, torch.zeros_like(q[len(tokens):])))
+                return out
+
+            with patch.object(Attention, "forward", dense_attention):
+                hidden = runner.model(torch.tensor(tokens + [0]*padding, device="cuda"),
+                                      torch.tensor(positions + [0]*padding, device="cuda"))
+                expected = runner.model.compute_logits(hidden[cu_q[1:]-1]).float().cpu()
+            for i, row in enumerate(rows):
+                error = ((actual[i]-expected[i]).norm() / expected[i].norm()).item()
+                self.assertLess(error, 0.025, f"step={step}, req={ids[i]}, prefill={row.is_prefill}, "
+                                f"cached={starts[i]}, q_len={sizes[i]}, batch_q={sizes}, relative_L2={error}")
+                offsets[ids[i]] = ends[i]
+            return sampled
+
+        counts = dict.fromkeys(streams, 0)
+        with patch.object(runner, "run", compare_step):
+            while not llm.is_finished():
+                outputs, _ = llm.step()
+                for output in outputs:
+                    counts[output.request_id] += len(output.new_token_ids)
         self.assertGreater(llm.mixed_steps, 0)
-        for req, expected in zip(ids, reference):
-            self.assertEqual(len(actual[req]), len(expected))
-            for x, y in zip(actual[req], expected):
-                # varlen 和专用 decode kernel 的浮点规约顺序不同，比较相对 RMS 误差。
-                self.assertLess((x-y).norm().item() / y.norm().item(), 0.025)
+        self.assertEqual(counts, dict.fromkeys(streams, params.max_tokens))
+        for req, stream in streams.items():
+            self.assertEqual(offsets[req], len(stream)-1)
 
 
 if __name__ == "__main__":
